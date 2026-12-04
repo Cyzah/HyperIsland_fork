@@ -272,8 +272,15 @@
     <string name="privacy_island_customization">隐私岛参数自定义</string>
     <string name="privacy_island_permission_name">显示权限名称</string>
     <string name="privacy_island_application_name">显示应用名称</string>
+    <string name="privacy_island_display_mode">显示模式</string>
+    <string name="privacy_island_mode_attached">附着模式</string>
+    <string name="privacy_island_mode_attached_summary">将隐私提示附着到其他岛</string>
+    <string name="privacy_island_mode_independent">独立模式</string>
+    <string name="privacy_island_mode_independent_summary">显示一个单独隐私岛</string>
+    <string name="privacy_island_dot_position">显示位置</string>
+    <string name="privacy_island_dot_scope_independent">仅独立岛</string>
     <string name="privacy_island_dot">隐私圆点</string>
-    <string name="privacy_island_dot_scope">隐私圆点显示范围</string>
+    <string name="privacy_island_dot_scope">显示范围</string>
     <string name="privacy_island_dot_scope_keep">仅常驻岛</string>
     <string name="privacy_island_dot_scope_all">所有岛</string>
     <string name="privacy_island_icon">隐私图标</string>
@@ -707,6 +714,9 @@
     <string name="hide_behavior_notification_center_summary">适用于下拉通知中心，包括从锁屏下拉。</string>
     <string name="hide_behavior_foreground_app">前台应用隐藏自身超级岛</string>
     <string name="hide_behavior_foreground_app_summary">前台应用打开时隐藏自身超级岛</string>
+    <string name="hide_behavior_lockscreen_expand_section">锁屏展开</string>
+    <string name="hide_behavior_lockscreen_auto_expand">允许锁屏自动展开</string>
+    <string name="hide_behavior_lockscreen_auto_expand_summary">亮屏锁屏时，允许支持自动展开的超级岛展开</string>
     <string name="open_onboarding">打开初始引导</string>
     <string name="open_onboarding_summary">重新查看欢迎与快速上手流程</string>
     <string name="hide_desktop_icon">隐藏桌面图标</string>
