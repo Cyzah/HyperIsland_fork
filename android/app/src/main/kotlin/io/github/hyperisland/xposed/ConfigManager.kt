@@ -1,9 +1,12 @@
 package io.github.hyperisland.xposed
 
+import io.github.hyperisland.data.ConfigStorageSchema
 import android.content.SharedPreferences
+import io.github.hyperisland.data.RemotePrefsRouting
 import io.github.libxposed.api.XposedModule
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 /**
  * 基于 RemotePreferences 的配置管理器。RemotePreferences 打开时会初始化整组数据，
@@ -12,23 +15,18 @@ import java.util.concurrent.ConcurrentHashMap
 object ConfigManager {
 
     private const val TAG = "HyperIsland[ConfigManager]"
-    private const val FLUTTER_KEY_PREFIX = "flutter."
-    private const val PREFS_CORE = "HyperIslandXposedCore"
-    private const val PREFS_SHARD_PREFIX = "HyperIslandXposedShard"
-    private const val SHARD_COUNT = 32
-    /** Flutter shared_preferences 存储 double 时使用的 Base64 前缀（不需要解码，直接截取）。 */
-    private const val DOUBLE_PREFIX_ENCODED = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBEb3VibGUu"
 
     @Volatile private var corePrefs: SharedPreferences? = null
     @Volatile private var initialized = false
     @Volatile private var module: XposedModule? = null
 
-    private val shardPrefs = arrayOfNulls<SharedPreferences>(SHARD_COUNT)
+    private val shardPrefs = AtomicReferenceArray<SharedPreferences>(RemotePrefsRouting.SHARD_COUNT)
     private val appConfigCache = ConcurrentHashMap<String, CachedAppConfig>()
 
     @Volatile private var appPackagesCache = AppPackagesCache("", emptyList())
 
     private val changeListeners = mutableListOf<() -> Unit>()
+    private val matchingChangeListeners = mutableListOf<Pair<(String) -> Boolean, () -> Unit>>()
     private val keyedChangeListeners = mutableMapOf<String, MutableList<() -> Unit>>()
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -45,12 +43,13 @@ object ConfigManager {
     fun init(module: XposedModule) {
         if (initialized) return
         try {
-            val p = module.getRemotePreferences(PREFS_CORE)
+            val p = module.getRemotePreferences(RemotePrefsRouting.CORE_NAME)
             p.registerOnSharedPreferenceChangeListener(prefsListener)
             corePrefs = p
             this.module = module
             initialized = true
-            module.log { "$TAG: remote prefs '$PREFS_CORE' loaded" }
+            keyedChangeListeners.keys.forEach { prefsForKey(it.removePrefix(RemotePrefsRouting.KEY_PREFIX)) }
+            module.log { "$TAG: remote prefs '${RemotePrefsRouting.CORE_NAME}' loaded" }
             notifyListeners()
         } catch (e: UnsupportedOperationException) {
             module.logWarn("$TAG: init failed: embedded framework, remote prefs unavailable")
@@ -70,6 +69,13 @@ object ConfigManager {
     @Synchronized
     fun addChangeListener(key: String, listener: () -> Unit) {
         keyedChangeListeners.getOrPut(fk(key), ::mutableListOf).add(listener)
+        prefsForKey(key)
+    }
+
+    /** Observe matching keys in groups already used by the feature. */
+    @Synchronized
+    fun addChangeListenerMatching(matches: (String) -> Boolean, listener: () -> Unit) {
+        matchingChangeListeners += matches to listener
     }
 
     // ── 类型化读取 ──────────────────────────────────────────────────────────────
@@ -88,11 +94,14 @@ object ConfigManager {
 
     fun getString(key: String, default: String = ""): String =
         try {
-            when (val value = appConfigValue(key)) {
+            val value = when (val stored = appConfigValue(key)) {
                 AppConfigMissing -> default
                 null -> prefsForKey(key)?.getString(fk(key), default) ?: default
-                else -> value.toString()
+                else -> stored.toString()
             }
+            if (key.startsWith(ConfigStorageSchema.CHANNEL_TEMPLATE_PREFIX)) {
+                ConfigStorageSchema.channelTemplate(value)
+            } else value
         }
         catch (_: ClassCastException) { default }
 
@@ -120,36 +129,43 @@ object ConfigManager {
      * 格式为 "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBEb3VibGUu" + value。
      * 直接截取前缀后的字符串即可获取实际 double 值。
      */
-    fun getDouble(key: String, default: Double): Double {
-        val raw = try { prefsForKey(key)?.getString(fk(key), null) } catch (_: Throwable) { null }
-            ?: return default
-        return try {
-            if (raw.startsWith(DOUBLE_PREFIX_ENCODED)) {
-                raw.substring(DOUBLE_PREFIX_ENCODED.length).trim().toDoubleOrNull() ?: default
-            } else {
-                raw.toDoubleOrNull() ?: default
+    fun getDouble(key: String, default: Double): Double =
+        numericValue(key)?.toDouble() ?: default
+
+    fun getFloat(key: String, default: Float): Float =
+        numericValue(key)?.toFloat() ?: default
+
+    private fun numericValue(key: String): Number? {
+        val value = appConfigValue(key) ?: try {
+            val prefs = prefsForKey(key)
+            try {
+                prefs?.getString(fk(key), null)
+            } catch (_: ClassCastException) {
+                try {
+                    prefs?.getLong(fk(key), 0L)
+                } catch (_: ClassCastException) {
+                    try {
+                        prefs?.getInt(fk(key), 0)
+                    } catch (_: ClassCastException) {
+                        prefs?.getFloat(fk(key), Float.NaN)
+                    }
+                }
             }
-        } catch (_: Throwable) { default }
+        } catch (_: ClassCastException) {
+            null
+        }
+        return when (value) {
+            is Number -> value
+            is String -> ConfigStorageSchema.decodeDouble(value)
+            else -> null
+        }
     }
 
-    /**
-     * Flutter 的 double 在 Android SharedPreferences 中以 String 存储，
-     * 优先用 getString 读取再转换，若失败再尝试 getFloat。
-     */
-    fun getFloat(key: String, default: Float): Float =
-        try {
-            val prefs = prefsForKey(key)
-            val raw = prefs?.getString(fk(key), null)
-            if (raw != null && raw.startsWith(DOUBLE_PREFIX_ENCODED)) {
-                raw.substring(DOUBLE_PREFIX_ENCODED.length).trim().toFloatOrNull() ?: default
-            } else {
-                raw?.toFloatOrNull() ?: prefs?.getFloat(fk(key), default) ?: default
-            }
-        }
-        catch (_: ClassCastException) { default }
-
-    fun contains(key: String): Boolean =
-        prefsForKey(key)?.contains(fk(key)) ?: false
+    fun contains(key: String): Boolean = when (appConfigValue(key)) {
+        AppConfigMissing -> false
+        null -> prefsForKey(key)?.contains(fk(key)) ?: false
+        else -> true
+    }
 
     fun isDebugLogEnabled(): Boolean = getBoolean("pref_debug_log", false)
 
@@ -176,15 +192,15 @@ object ConfigManager {
 
     // ── 内部实现 ────────────────────────────────────────────────────────────────
 
-    private fun fk(key: String) = "$FLUTTER_KEY_PREFIX$key"
+    private fun fk(key: String) = "${RemotePrefsRouting.KEY_PREFIX}$key"
 
     private fun appConfigValue(key: String): Any? {
-        parseAppField(key, TOAST_FIELDS)?.let { field ->
+        parseAppField(key, toastFields)?.let { field ->
             val config = appConfigJson(field.pkg) ?: return null
             return config.optJSONObject("toast")?.opt(field.name)?.takeUnless { it == JSONObject.NULL }
                 ?: AppConfigMissing
         }
-        parseAppField(key, NOTIFICATION_FIELDS)?.let { field ->
+        parseAppField(key, notificationFields)?.let { field ->
             val config = appConfigJson(field.pkg) ?: return null
             return config.optJSONObject("notification")?.opt(field.name)?.takeUnless { it == JSONObject.NULL }
                 ?: AppConfigMissing
@@ -226,15 +242,15 @@ object ConfigManager {
         }
     }
 
-    private fun parseAppField(key: String, fields: Map<String, String>): AppField? {
-        for ((prefix, name) in fields.entries.sortedByDescending { it.key.length }) {
+    private fun parseAppField(key: String, fields: List<Pair<String, String>>): AppField? {
+        for ((prefix, name) in fields) {
             if (key.startsWith(prefix)) return AppField(key.removePrefix(prefix), name)
         }
         return null
     }
 
     private fun parseChannelField(key: String): ChannelField? {
-        for ((prefix, name) in CHANNEL_FIELDS.entries.sortedByDescending { it.key.length }) {
+        for ((prefix, name) in channelFields) {
             if (!key.startsWith(prefix)) continue
             val rest = key.removePrefix(prefix)
             val pkg = appPackages().firstOrNull { rest == it || rest.startsWith("${it}_") }
@@ -266,7 +282,7 @@ object ConfigManager {
             appPackagesCache = AppPackagesCache("", emptyList())
             return
         }
-        val rawKey = key.removePrefix(FLUTTER_KEY_PREFIX)
+        val rawKey = key.removePrefix(RemotePrefsRouting.KEY_PREFIX)
         if (rawKey.startsWith("pref_app_config_")) {
             appConfigCache.remove(rawKey.removePrefix("pref_app_config_"))
         }
@@ -276,16 +292,16 @@ object ConfigManager {
     }
 
     private fun prefsForKey(key: String): SharedPreferences? {
-        if (isCoreKey(key)) return corePrefs
-        val index = shardForKey(fk(key))
-        shardPrefs[index]?.let { return it }
+        val index = RemotePrefsRouting.shardIndexForKey(key) ?: return corePrefs
+        shardPrefs.get(index)?.let { return it }
         val m = module ?: return null
         return synchronized(this) {
-            shardPrefs[index] ?: try {
-                m.getRemotePreferences("$PREFS_SHARD_PREFIX$index").also { prefs ->
+            shardPrefs.get(index) ?: try {
+                val name = RemotePrefsRouting.shardName(index)
+                m.getRemotePreferences(name).also { prefs ->
                     prefs.registerOnSharedPreferenceChangeListener(prefsListener)
-                    shardPrefs[index] = prefs
-                    m.log { "$TAG: remote prefs '$PREFS_SHARD_PREFIX$index' loaded" }
+                    shardPrefs.set(index, prefs)
+                    m.log { "$TAG: remote prefs '$name' loaded" }
                 }
             } catch (e: Throwable) {
                 m.logError("$TAG: shard $index load failed: ${e.message}")
@@ -294,19 +310,13 @@ object ConfigManager {
         }
     }
 
-    private fun isCoreKey(key: String): Boolean {
-        return key in CORE_PREF_KEYS || key.startsWith("pref_scene_surface_") ||
-            key.startsWith("pref_expand_animation_") || key.startsWith("pref_expand_collapse_") ||
-            key == "pref_expand_top_gap" || key == "pref_expand_content_top_gap"
-    }
-
-    private fun shardForKey(key: String): Int {
-        return (key.hashCode() and Int.MAX_VALUE) % SHARD_COUNT
-    }
-
     private fun notifyListeners(key: String? = null) {
         val listeners = synchronized(this) {
-            changeListeners + if (key == null) keyedChangeListeners.values.flatten()
+            val rawKey = key?.removePrefix(RemotePrefsRouting.KEY_PREFIX)
+            val matching = matchingChangeListeners.mapNotNull { (matches, listener) ->
+                listener.takeIf { rawKey == null || matches(rawKey) }
+            }
+            changeListeners + matching + if (key == null) keyedChangeListeners.values.flatten()
             else keyedChangeListeners[key].orEmpty()
         }
         listeners.forEach { runCatching { it() } }
@@ -318,242 +328,10 @@ object ConfigManager {
     private data class AppPackagesCache(val raw: String, val packages: List<String>)
     private object AppConfigMissing
 
-    private val TOAST_FIELDS = linkedMapOf(
-        "pref_toast_forward_" to "forward",
-        "pref_toast_block_" to "block",
-        "pref_toast_show_notification_" to "show_notification",
-        "pref_toast_show_island_icon_" to "show_island_icon",
-        "pref_toast_first_float_" to "first_float",
-        "pref_toast_enable_float_" to "enable_float",
-        "pref_toast_preserve_small_icon_" to "preserve_small_icon",
-        "pref_toast_marquee_" to "marquee",
-        "pref_toast_marquee_auto_hide_" to "marquee_auto_hide",
-        "pref_toast_timeout_" to "timeout",
-        "pref_toast_highlight_color_" to "highlight_color",
-        "pref_toast_dynamic_highlight_color_" to "dynamic_highlight_color",
-        "pref_toast_show_left_highlight_" to "show_left_highlight",
-        "pref_toast_show_right_highlight_" to "show_right_highlight",
-        "pref_toast_outer_glow_" to "outer_glow",
-        "pref_toast_out_effect_color_" to "out_effect_color",
-        "pref_toast_island_outer_glow_" to "island_outer_glow",
-        "pref_toast_island_outer_glow_color_" to "island_outer_glow_color",
-        "pref_toast_filter_mode_" to "filter_mode",
-        "pref_toast_filter_whitelist_keywords_" to "whitelist_keywords",
-        "pref_toast_filter_blacklist_keywords_" to "blacklist_keywords"
-    )
+    private val toastFields = sortedFields(ConfigStorageSchema.toastFields)
+    private val notificationFields = sortedFields(ConfigStorageSchema.notificationFields)
+    private val channelFields = sortedFields(ConfigStorageSchema.channelFields)
 
-    private val NOTIFICATION_FIELDS = linkedMapOf(
-        "pref_media_island_enabled_" to "enabled",
-        "pref_media_island_normal_notification_" to "normal_notification",
-        "pref_media_island_show_island_" to "show_island",
-        "pref_media_outer_glow_" to "outer_glow",
-        "pref_media_out_effect_color_" to "out_effect_color",
-        "pref_media_island_outer_glow_" to "island_outer_glow",
-        "pref_media_island_outer_glow_color_" to "island_outer_glow_color"
-    )
-
-    private val CHANNEL_FIELDS = linkedMapOf(
-        "pref_channel_template_" to "template",
-        "pref_channel_renderer_" to "renderer",
-        "pref_channel_icon_" to "icon",
-        "pref_channel_focus_" to "focus",
-        "pref_channel_show_notification_" to "show_notification",
-        "pref_channel_status_bar_icon_" to "status_bar_icon",
-        "pref_channel_show_island_icon_" to "show_island_icon",
-        "pref_channel_first_float_" to "first_float",
-        "pref_channel_enable_float_" to "enable_float",
-        "pref_channel_timeout_" to "timeout",
-        "pref_channel_marquee_" to "marquee",
-        "pref_channel_marquee_auto_hide_" to "marquee_auto_hide",
-        "pref_channel_restore_lockscreen_" to "restore_lockscreen",
-        "pref_channel_highlight_color_" to "highlight_color",
-        "pref_channel_dynamic_highlight_color_" to "dynamic_highlight_color",
-        "pref_channel_show_left_highlight_" to "show_left_highlight",
-        "pref_channel_show_right_highlight_" to "show_right_highlight",
-        "pref_channel_show_left_narrow_font_" to "show_left_narrow_font",
-        "pref_channel_show_right_narrow_font_" to "show_right_narrow_font",
-        "pref_channel_outer_glow_" to "outer_glow",
-        "pref_channel_island_outer_glow_" to "island_outer_glow",
-        "pref_channel_island_outer_glow_color_" to "island_outer_glow_color",
-        "pref_channel_out_effect_color_" to "out_effect_color",
-        "pref_channel_focus_custom_" to "focus_custom",
-        "pref_channel_island_custom_" to "island_custom",
-        "pref_channel_aod_text_" to "aod_text",
-        "pref_channel_aod_custom_" to "aod_custom",
-        "pref_channel_filter_mode_" to "filter_mode",
-        "pref_channel_filter_whitelist_keywords_" to "whitelist_keywords",
-        "pref_channel_filter_blacklist_keywords_" to "blacklist_keywords",
-        "pref_channel_island_enabled_" to "island_enabled"
-    )
-
-    private val CORE_PREF_KEYS = setOf(
-        "pref_show_welcome",
-        "pref_resume_notification",
-        "pref_download_show_task_icon",
-        "pref_screen_recorder_island",
-        "pref_screen_recorder_immediate_start",
-        "pref_screen_recorder_icon_style",
-        "pref_settings_home_entry",
-        "pref_settings_home_entry_position",
-        "pref_settings_home_entry_same_group",
-        "pref_settings_home_entry_icon_style",
-        "pref_bluetooth_island",
-        "pref_bluetooth_island_show_device_name",
-        "pref_bluetooth_island_display_duration_seconds",
-        "pref_bluetooth_island_outer_glow",
-        "pref_bluetooth_island_outer_glow_color",
-        "pref_bluetooth_island_whitelist_enabled",
-        "pref_bluetooth_island_whitelist_addresses",
-        "pref_wifi_tile_disconnect_only",
-        "pref_heart_rate_island",
-        "pref_heart_rate_island_read_mode",
-        "pref_heart_rate_island_device_address",
-        "pref_heart_rate_island_device_name",
-        "pref_heart_rate_island_show_unit",
-        "pref_round_icon",
-        "pref_round_icon_radius",
-        "pref_island_icon_size",
-        "pref_island_icon_padding",
-        "pref_marquee_feature",
-        "pref_marquee_speed",
-        "pref_big_island_max_width",
-        "pref_big_island_min_width",
-        "pref_smooth_island",
-        "pref_smooth_island_smoothing",
-        "pref_island_outline_mode",
-        "pref_focus_outline_mode",
-        "pref_small_island_glow",
-        "pref_outer_glow_range",
-        "pref_outer_glow_single_color",
-        "pref_outer_glow_base_color",
-        "pref_unlock_all_focus",
-        "pref_unlock_focus_auth",
-        "pref_charge_island",
-        "pref_charge_island_blocked",
-        "pref_charge_island_left_mode",
-        "pref_charge_island_right_mode",
-        "pref_charge_island_duration_mode",
-        "pref_charge_island_duration_seconds",
-        "pref_charge_island_outer_glow",
-        "pref_face_unlock_island",
-        "pref_face_unlock_island_first_float",
-        "pref_face_unlock_island_animation_style",
-        "pref_face_unlock_island_keep_until_keyguard_hidden",
-        "pref_music_island_spectrum",
-        "pref_music_island_spectrum_color_mode",
-        "pref_music_island_spectrum_gradient_start",
-        "pref_music_island_spectrum_gradient_end",
-        "pref_music_island_spectrum_bar_count",
-        "pref_home_assistant",
-        "pref_home_assistant_url",
-        "pref_home_assistant_token",
-        "pref_home_assistant_subscriptions",
-        "pref_home_assistant_screen_off_power_save",
-        "pref_home_assistant_display_seconds",
-        "pref_hide_lockscreen_face_unlock_icon",
-        "pref_lockscreen_negative_page_mode",
-        "pref_lockscreen_negative_page_enabled",
-        "pref_lockscreen_negative_page_dim_enabled",
-        "pref_lockscreen_negative_page_dim_amount",
-        "pref_lockscreen_negative_page_title",
-        "pref_default_first_float",
-        "pref_default_enable_float",
-        "pref_default_show_island_icon",
-        "pref_default_marquee",
-        "pref_default_marquee_auto_hide",
-        "pref_default_focus_notif",
-        "pref_default_suppress_heads_up",
-        "pref_default_aod_text",
-        "pref_default_dynamic_highlight_color",
-        "pref_default_outer_glow",
-        "pref_default_island_outer_glow",
-        "pref_default_force_outer_glow",
-        "pref_default_force_island_outer_glow",
-        "pref_default_out_effect_color",
-        "pref_default_island_outer_glow_color",
-        "pref_default_restore_lockscreen",
-        "pref_default_status_bar_icon",
-        "pref_default_timeout",
-        "pref_fullscreen_behavior",
-        "pref_landscape_behavior",
-        "pref_scene_dnd",
-        "pref_scene_fullscreen",
-        "pref_scene_landscape",
-        "pref_expanded_collapse_action",
-        "pref_big_island_collapse_action",
-        "pref_island_swipe_ignore_ongoing",
-        "pref_ai_enabled",
-        "pref_ai_prompt_in_user",
-        "pref_ai_custom_fields",
-        "pref_ai_timeout",
-        "pref_ai_temperature",
-        "pref_ai_max_tokens",
-        "pref_ai_trigger_char_count",
-        "pref_island_height",
-        "pref_island_text_area_height",
-        "pref_island_top_offset",
-        "pref_island_text_color_mode",
-        "pref_focus_notification_text_color_mode",
-        "pref_media_notification_text_color_mode",
-        "pref_island_blur_small_enabled",
-        "pref_island_blur_small_radius",
-        "pref_island_blur_small_color",
-        "pref_island_blur_big_enabled",
-        "pref_island_blur_big_radius",
-        "pref_island_blur_big_color",
-        "pref_island_blur_expand_enabled",
-        "pref_island_blur_expand_radius",
-        "pref_island_blur_expand_color",
-        "pref_island_glass_enabled",
-        "pref_island_glass_small_enabled",
-        "pref_island_glass_big_enabled",
-        "pref_island_glass_expand_enabled",
-        "pref_island_glass_edge_width",
-        "pref_island_glass_refraction",
-        "pref_island_glass_highlight",
-        "pref_island_glass_shadow",
-        "pref_island_glass_light_direction",
-        "pref_island_glass_dispersion",
-        "pref_island_glass_gyroscope",
-        "pref_island_glass_hdr_highlight",
-        "pref_island_glass_true_refraction",
-        "pref_island_refraction_small_enabled",
-        "pref_island_refraction_big_enabled",
-        "pref_island_refraction_expand_enabled",
-        "pref_island_glass_capture_fps",
-        "pref_island_glass_capture_quality",
-        "pref_keep_island",
-        "pref_keep_island_show_notification",
-        "pref_keep_island_auto_hide",
-        "pref_keep_island_hide_landscape",
-        "pref_keep_island_highlight_color",
-        "pref_keep_island_left_highlight",
-        "pref_keep_island_right_highlight",
-        "pref_keep_island_left_content",
-        "pref_keep_island_right_content",
-        "pref_keep_island_carousel_interval_seconds",
-        "pref_keep_island_focus_notification",
-        "pref_keep_island_focus_content_type",
-        "pref_keep_island_expand_text_color_mode",
-        "pref_keep_island_notification_title",
-        "pref_keep_island_notification_content",
-        "pref_keep_island_show_island_icon",
-        "pref_keep_island_custom_icon_path",
-        "pref_temp_hide_screen_pinning",
-        "pref_temp_hide_bouncer_showing",
-        "pref_temp_hide_fullscreen",
-        "pref_temp_hide_fullscreen_landscape_disable",
-        "pref_temp_hide_screen_locked",
-        "pref_temp_hide_allow_lockscreen_auto_expand",
-        "pref_temp_hide_notification_center",
-        "pref_temp_hide_foreground_app",
-        "pref_screenshot_temp_hide",
-        "pref_screenshot_lead_ms",
-        "pref_ui_glass_enabled",
-        "pref_ui_glass_transparency",
-        "pref_ui_glass_blur_radius",
-        "pref_debug_log",
-        "pref_debug_mode",
-        "pref_debug_disabled_hooks"
-    )
+    private fun sortedFields(fields: Map<String, ConfigStorageSchema.LegacyField>): List<Pair<String, String>> =
+        fields.entries.sortedByDescending { it.value.prefix.length }.map { it.value.prefix to it.key }
 }

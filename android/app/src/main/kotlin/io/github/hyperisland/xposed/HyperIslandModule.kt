@@ -4,6 +4,7 @@ import io.github.hyperisland.xposed.hook.SystemUI.DynamicIslandVisibilityHook
 import io.github.hyperisland.xposed.hook.SystemUI.BackGround.IslandBlurHook
 import io.github.hyperisland.xposed.hook.SystemUI.outline.IslandOutlineHook
 import io.github.hyperisland.xposed.hook.SystemUI.geometry.BigIslandMinWidthHook
+import io.github.hyperisland.xposed.hook.SystemUI.geometry.IslandFixedWidthHook
 import io.github.hyperisland.xposed.hook.SystemUI.geometry.IslandIconHook
 import io.github.hyperisland.xposed.hook.SystemUI.geometry.IslandTextSizeHook
 import io.github.hyperisland.xposed.hook.SystemUI.geometry.IslandTopOffsetHook
@@ -48,6 +49,7 @@ import io.github.hyperisland.xposed.hook.SystemUI.extensions.WifiTileDisconnectH
 import io.github.hyperisland.xposed.hook.SystemUI.extensions.StatusBarScrollToTopHook.StatusBarScrollToTopMode
 import io.github.hyperisland.xposed.hook.SystemUI.extensions.PrivacyDotDisableHook
 import io.github.hyperisland.xposed.hook.SystemUI.extensions.StatusBarScrollToTopHook
+import io.github.hyperisland.xposed.hook.SystemUI.extensions.SystemUiEffectLevelHook
 import io.github.hyperisland.xposed.hook.SystemUI.extensions.BluetoothUnlockToastHook
 import io.github.hyperisland.xposed.hook.SystemUI.BackGround.IslandBackgroundHook
 import io.github.hyperisland.xposed.hook.SystemUI.geometry.IslandDimenHook
@@ -92,6 +94,7 @@ class HyperIslandModule : XposedModule() {
         when (param.packageName) {
             "com.android.systemui" -> {
                 IslandPerformanceMonitor.init(this, param)
+                SystemUiEffectLevelHook.init(this, param)
                 HookUtils.initializeLoaderDiagnostics(this, param.defaultClassLoader)
                 if (ConfigManager.getBoolean("pref_face_unlock_island", false)) {
                     FaceUnlockStateHook.init(this, param)
@@ -112,6 +115,7 @@ class HyperIslandModule : XposedModule() {
                 MarqueeHook.init(this, param)
                 IslandTextSizeHook.init(this, param)
                 BigIslandMinWidthHook.init(this, param)
+                IslandFixedWidthHook.init(this, param)
                 IslandIconHook.init(this, param)
                 IslandIconColorHook.init(this, param)
                 UnlockAllFocusHook.init(this, param)
